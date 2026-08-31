@@ -1,3 +1,6 @@
 <Solution>
   <Project Path="DbOptimizer.Agent/DbOptimizer.Agent.csproj" />
+  <Folder Name="/tests/">
+    <Project Path="tests/DbOptimizer.Agent.Tests/DbOptimizer.Agent.Tests.csproj" />
+  </Folder>
 </Solution>

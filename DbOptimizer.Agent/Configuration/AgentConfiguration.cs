@@ -50,4 +50,12 @@ public class AgentConfiguration
     /// Default: 0.0001.
     /// </summary>
     public double FloatEpsilon { get; set; } = 0.0001;
+
+    /// <summary>
+    /// Maximum number of per-row hashes collected for order-independent comparison.
+    /// Above this limit, order-independent hashing is skipped and 'RowHashCapExceeded'
+    /// is reported as the validation skip reason when checksums don't match.
+    /// Default: 500,000 (~4MB memory). Set to 0 to disable the cap.
+    /// </summary>
+    public int OrderIndependentHashRowLimit { get; set; } = 500_000;
 }
