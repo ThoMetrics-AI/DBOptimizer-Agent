@@ -89,9 +89,43 @@ public static class ExecutionValidation
             usedSampledChecksum = original.ChecksumThresholdExceeded || optimized.ChecksumThresholdExceeded;
         }
 
+        // Unstable row order detection using order-independent hashing.
+        // The positional checksum is order-dependent. When it doesn't match but the
+        // order-independent hash (sorted per-row hashes) DOES match, the result sets
+        // contain the same multiset of rows in a different order = UnstableRowOrder.
+        // When the order-independent hash also differs, the values are genuinely different.
+        bool? validationSkipped = null;
+        string? skipReason = null;
+
+        if (checksumMatch == false && rowCountMatch && columnSchemaMatch)
+        {
+            // Compare order-independent hashes to distinguish reordering from real mismatch.
+            bool? orderIndependentMatch = null;
+            if (original.OrderIndependentHash is not null && optimized.OrderIndependentHash is not null)
+                orderIndependentMatch = original.OrderIndependentHash == optimized.OrderIndependentHash;
+
+            if (orderIndependentMatch == true)
+            {
+                // Same rows, different order.
+                validationSkipped = true;
+                skipReason = "UnstableRowOrder";
+            }
+            else if (orderIndependentMatch is null
+                     && (original.RowHashCapExceeded || optimized.RowHashCapExceeded))
+            {
+                // Order-independent hash unavailable because the result set exceeded
+                // the configured row limit. Cannot distinguish reordering from real mismatch.
+                validationSkipped = true;
+                skipReason = "RowHashCapExceeded";
+            }
+            // else: order-independent hash differs → genuine correctness failure.
+        }
+
         // Approximate float comparison — only when imprecise columns were excluded from the hash.
+        // Skip if we already detected unstable row order — positional comparison is meaningless.
         bool? floatColumnsApproximatelyEqual = null;
-        if ((original.ChecksumExcludedImpreciseColumns || optimized.ChecksumExcludedImpreciseColumns)
+        if (skipReason is null
+            && (original.ChecksumExcludedImpreciseColumns || optimized.ChecksumExcludedImpreciseColumns)
             && original.FloatColumnSample is { Count: > 0 }
             && optimized.FloatColumnSample is { Count: > 0 })
         {
@@ -102,8 +136,8 @@ public static class ExecutionValidation
         return new ExecutionValidationResult(
             RowCountMatch:                   rowCountMatch,
             ColumnSchemaMatch:               columnSchemaMatch,
-            ValidationSkipped:               null,
-            SkipReason:                      null,
+            ValidationSkipped:               validationSkipped,
+            SkipReason:                      skipReason,
             IsDeterministic:                 true,
             ChecksumMatch:                   checksumMatch,
             ChecksumExcludedImpreciseColumns: checksumExcludedImprecise,

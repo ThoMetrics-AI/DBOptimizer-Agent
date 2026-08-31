@@ -133,6 +133,11 @@ public class SqlServerCrawler
             });
         }
 
+        // Capture estimated execution plans for each object.
+        // This provides plan context to Claude on the first optimization call,
+        // eliminating the need for a separate baselines phase before optimization.
+        await CaptureEstimatedPlansAsync(connection, results, cancellationToken);
+
         _logger.LogInformation(
             "Crawled {Count} objects from {Server}/{Database}",
             results.Count, serverInfo.ServerName, serverInfo.DatabaseName);
@@ -450,5 +455,84 @@ public class SqlServerCrawler
         }
 
         return [.. hints];
+    }
+
+    /// <summary>
+    /// Captures estimated execution plans for each discovered object via SET SHOWPLAN_XML ON.
+    /// Per-object try/catch ensures a compilation failure leaves the plan null and discovery continues.
+    /// </summary>
+    private async Task CaptureEstimatedPlansAsync(
+        SqlConnection _unused,
+        List<DiscoveredObjectDto> objects,
+        CancellationToken cancellationToken)
+    {
+        int captured = 0, failed = 0;
+
+        // Use a dedicated connection for plan capture. SET SHOWPLAN_XML ON changes
+        // session state and cannot share a connection that may have pending results.
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        foreach (var obj in objects)
+        {
+            try
+            {
+                var quotedName = $"[{obj.SchemaName}].[{obj.ObjectName}]";
+
+                // For functions with parameters, supply NULL for each so SQL Server can compile
+                // an estimated plan. Procs handle missing params gracefully in SHOWPLAN_XML mode.
+                var nullArgs = obj.Parameters.Count > 0
+                    ? string.Join(", ", obj.Parameters.Where(p => !p.IsOutput).Select(_ => "NULL"))
+                    : "";
+
+                var planSql = obj.ObjectTypeId switch
+                {
+                    1 => $"EXEC {quotedName}",                              // StoredProcedure (handles missing params)
+                    2 => $"SELECT * FROM {quotedName}",                     // View
+                    3 => $"SELECT {quotedName}({nullArgs})",                 // ScalarFunction
+                    4 or 5 => $"SELECT * FROM {quotedName}({nullArgs})",     // TVF / MultiStatementTVF
+                    _ => null
+                };
+
+                if (planSql is null) continue;
+
+                // SET SHOWPLAN_XML must be the only statement in its batch.
+                await using (var onCmd = new SqlCommand("SET SHOWPLAN_XML ON", connection))
+                {
+                    onCmd.CommandTimeout = 30;
+                    await onCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                string? planXml = null;
+                try
+                {
+                    await using var planCmd = new SqlCommand(planSql, connection);
+                    planCmd.CommandTimeout = 30;
+                    await using var reader = await planCmd.ExecuteReaderAsync(cancellationToken);
+                    if (await reader.ReadAsync(cancellationToken))
+                        planXml = reader.GetString(0);
+                }
+                finally
+                {
+                    await using var offCmd = new SqlCommand("SET SHOWPLAN_XML OFF", connection);
+                    offCmd.CommandTimeout = 10;
+                    await offCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                obj.EstimatedExecutionPlanXml = planXml;
+                captured++;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    "Could not capture estimated plan for {Schema}.{Object}: {Error}",
+                    obj.SchemaName, obj.ObjectName, ex.Message);
+                failed++;
+            }
+        }
+
+        _logger.LogInformation(
+            "Estimated plans: {Captured} captured, {Failed} failed out of {Total} objects",
+            captured, failed, objects.Count);
     }
 }

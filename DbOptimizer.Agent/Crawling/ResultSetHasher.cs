@@ -9,12 +9,16 @@ namespace DbOptimizer.Agent.Crawling;
 /// Result returned by <see cref="ResultSetHasher.HashCurrentResultSetAsync"/>.
 /// </summary>
 internal record HashCurrentResultSetResult(
-    /// <summary>XxHash64 of all included columns; null when the row threshold was exceeded.</summary>
+    /// <summary>XxHash64 of all included columns in positional order; null when the row threshold was exceeded.</summary>
     ulong? Hash,
+    /// <summary>XxHash64 of sorted per-row hashes (order-independent). Null when threshold exceeded.</summary>
+    ulong? OrderIndependentHash,
     bool ExcludedImpreciseColumns,
     int RowCount,
     /// <summary>True when the row count exceeded the configured threshold and Hash is null.</summary>
     bool ThresholdExceeded,
+    /// <summary>True when the row count exceeded OrderIndependentHashRowLimit and OI hash is null.</summary>
+    bool RowHashCapExceeded,
     /// <summary>
     /// Up to <see cref="ResultSetHasher.FloatSampleLimit"/> rows of double? values for each
     /// imprecise-type column (float, real, money).  Null when no imprecise columns exist.
@@ -62,7 +66,8 @@ internal static class ResultSetHasher
         int threshold,
         ILogger logger,
         string objectName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int orderIndependentHashRowLimit = 500_000)
     {
         // Pre-compute per-column inclusion flags and identify imprecise-column ordinals.
         var include = new bool[schema.Count];
@@ -90,6 +95,11 @@ internal static class ResultSetHasher
         int rowCount = 0;
         bool thresholdExceeded = false;
 
+        // Per-row hashes for order-independent comparison.
+        // Capped to limit memory: 8 bytes per hash, 500K rows = ~4MB.
+        List<ulong>? rowHashes = [];
+        bool rowHashCapExceeded = false;
+
         // Float sample — only populated when imprecise columns exist.
         List<double?[]>? floatSampleList = impreciseOrdinals.Count > 0 ? [] : null;
 
@@ -97,7 +107,9 @@ internal static class ResultSetHasher
         {
             rowCount++;
 
-            // Once the threshold is exceeded, switch to count-only mode.
+            // Once the threshold is exceeded, stop the streaming positional hash
+            // but continue collecting per-row hashes for order-independent comparison.
+            // Memory: 8 bytes per row (ulong), ~1.6MB for 200K rows — acceptable.
             if (!thresholdExceeded && rowCount > threshold)
             {
                 thresholdExceeded = true;
@@ -107,21 +119,41 @@ internal static class ResultSetHasher
                     objectName, threshold, rowCount);
             }
 
-            // Hash included columns while below threshold.
-            if (!thresholdExceeded)
+            // Always compute per-row hash for order-independent comparison.
+            // Only feed the streaming positional hasher when below threshold.
             {
+                var rowHasher = new XxHash64();
                 for (int i = 0; i < schema.Count; i++)
                 {
                     if (!include[i]) continue;
 
                     if (reader.IsDBNull(i))
-                        hasher.Append(NullSentinel);
+                    {
+                        if (!thresholdExceeded) hasher.Append(NullSentinel);
+                        rowHasher.Append(NullSentinel);
+                    }
                     else
-                        AppendColumnValue(ref hasher, reader, i);
+                    {
+                        if (!thresholdExceeded) AppendColumnValue(ref hasher, reader, i);
+                        AppendColumnValue(ref rowHasher, reader, i);
+                    }
 
-                    hasher.Append(ColumnSeparator);
+                    if (!thresholdExceeded) hasher.Append(ColumnSeparator);
+                    rowHasher.Append(ColumnSeparator);
                 }
-                hasher.Append(RowSeparator);
+                if (!thresholdExceeded) hasher.Append(RowSeparator);
+                if (rowHashes is not null)
+                {
+                    if (orderIndependentHashRowLimit > 0 && rowHashes.Count >= orderIndependentHashRowLimit)
+                    {
+                        rowHashes = null;
+                        rowHashCapExceeded = true;
+                    }
+                    else
+                    {
+                        rowHashes.Add(rowHasher.GetCurrentHashAsUInt64());
+                    }
+                }
             }
 
             // Capture float column values for the first FloatSampleLimit rows.
@@ -140,7 +172,18 @@ internal static class ResultSetHasher
         ulong? hash = thresholdExceeded ? null : hasher.GetCurrentHashAsUInt64();
         IReadOnlyList<double?[]>? floatSample = floatSampleList is { Count: > 0 } ? floatSampleList : null;
 
-        return new HashCurrentResultSetResult(hash, excludedAny, rowCount, thresholdExceeded, floatSample);
+        // Order-independent hash: sort per-row hashes, then hash the sorted sequence.
+        ulong? orderIndependentHash = null;
+        if (rowHashes is { Count: > 0 })
+        {
+            rowHashes.Sort();
+            var sortedHasher = new XxHash64();
+            foreach (var rh in rowHashes)
+                sortedHasher.Append(BitConverter.GetBytes(rh));
+            orderIndependentHash = sortedHasher.GetCurrentHashAsUInt64();
+        }
+
+        return new HashCurrentResultSetResult(hash, orderIndependentHash, excludedAny, rowCount, thresholdExceeded, rowHashCapExceeded, floatSample);
     }
 
     /// <summary>

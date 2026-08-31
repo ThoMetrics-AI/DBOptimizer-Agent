@@ -22,9 +22,13 @@ public record CapturedMetrics(
     IReadOnlyList<string> MissingIndexSuggestions,
     IReadOnlyList<(string Name, string TypeName)>? ColumnSchema,
     ulong? ResultHash,
+    /// <summary>Hash of sorted per-row hashes — order-independent. Null when threshold exceeded.</summary>
+    ulong? OrderIndependentHash,
     bool ChecksumExcludedImpreciseColumns,
     /// <summary>True when the row count exceeded the threshold and ResultHash is null.</summary>
     bool ChecksumThresholdExceeded,
+    /// <summary>True when row count exceeded OrderIndependentHashRowLimit.</summary>
+    bool RowHashCapExceeded,
     /// <summary>
     /// Up to 500 rows of double? values for each excluded float/real/money column.
     /// Null when no imprecise columns were present.
@@ -68,6 +72,8 @@ public class SqlObjectExecutor
         @"^\s*(CREATE\s+(?:OR\s+ALTER\s+)?|ALTER\s+)(PROCEDURE|PROC|VIEW|FUNCTION)\s+(?:\[?\w+\]?\s*\.\s*)?\[?\w+\]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.Multiline);
 
+    public string ConnectionString => _connectionString;
+
     public SqlObjectExecutor(AgentConfiguration configuration, ILogger<SqlObjectExecutor> logger)
     {
         _connectionString = configuration.SqlConnectionString;
@@ -84,14 +90,28 @@ public class SqlObjectExecutor
         string parametersJson,
         CancellationToken cancellationToken = default)
     {
+        await using var resolveConn = new SqlConnection(_connectionString);
+        await resolveConn.OpenAsync(cancellationToken);
+        var resolved = await ResolveParametersAsync(parametersJson, resolveConn, cancellationToken);
+        return await ExecuteAndCaptureAsync(jobObject, resolved, cancellationToken);
+    }
+
+    /// <summary>
+    /// Overload accepting pre-resolved parameters. Use when the same resolved values
+    /// must be reused across original and optimized executions for a fair comparison.
+    /// </summary>
+    public async Task<CapturedMetrics> ExecuteAndCaptureAsync(
+        JobObjectDto jobObject,
+        Dictionary<string, object?> resolvedParameters,
+        CancellationToken cancellationToken = default)
+    {
         var infoMessages = new List<string>();
 
         await using var connection = new SqlConnection(_connectionString);
         connection.InfoMessage += (_, e) => infoMessages.Add(e.Message);
         await connection.OpenAsync(cancellationToken);
 
-        // Resolve $query-based parameters against the live database before building the command.
-        var parameters = await ResolveParametersAsync(parametersJson, connection, cancellationToken);
+        var parameters = resolvedParameters;
 
         const string statsSql = """
             SET STATISTICS IO ON;
@@ -111,7 +131,9 @@ public class SqlObjectExecutor
         int rowsReturned = 0;
         IReadOnlyList<(string Name, string TypeName)>? columnSchema = null;
         ulong? resultHash = null;
+        ulong? orderIndependentHash = null;
         bool checksumExcludedImprecise = false;
+        bool rowHashCapExceeded = false;
         bool checksumThresholdExceeded = false;
         IReadOnlyList<double?[]>? floatColumnSample = null;
 
@@ -140,10 +162,13 @@ public class SqlObjectExecutor
 
                 var hashResult = await ResultSetHasher.HashCurrentResultSetAsync(
                     reader, columnSchema, _configuration.ChecksumRowThreshold,
-                    _logger, jobObject.ObjectName, cancellationToken);
+                    _logger, jobObject.ObjectName, cancellationToken,
+                    _configuration.OrderIndependentHashRowLimit);
                 resultHash = hashResult.Hash;
+                orderIndependentHash = hashResult.OrderIndependentHash;
                 checksumExcludedImprecise = hashResult.ExcludedImpreciseColumns;
                 checksumThresholdExceeded = hashResult.ThresholdExceeded;
+                rowHashCapExceeded = hashResult.RowHashCapExceeded;
                 floatColumnSample = hashResult.FloatSample;
                 rowsReturned += hashResult.RowCount;
             }
@@ -177,8 +202,10 @@ public class SqlObjectExecutor
             MissingIndexSuggestions:           missingIndexes,
             ColumnSchema:                      columnSchema,
             ResultHash:                        resultHash,
+            OrderIndependentHash:              orderIndependentHash,
             ChecksumExcludedImpreciseColumns:  checksumExcludedImprecise,
             ChecksumThresholdExceeded:         checksumThresholdExceeded,
+            RowHashCapExceeded:                rowHashCapExceeded,
             FloatColumnSample:                 floatColumnSample);
     }
 
@@ -654,11 +681,13 @@ public class SqlObjectExecutor
     // -------------------------------------------------------------------------
 
     /// <summary>
+    /// <summary>
     /// Parses parametersJson and resolves any $query-envelope values by executing their
     /// sampling query against the live database. Literal values are returned unchanged.
     /// On query failure, substitutes DBNull and logs a warning so execution can continue.
+    /// Public so callers can resolve once and pass to multiple ExecuteAndCaptureAsync calls.
     /// </summary>
-    private async Task<Dictionary<string, object?>> ResolveParametersAsync(
+    public async Task<Dictionary<string, object?>> ResolveParametersAsync(
         string parametersJson,
         SqlConnection connection,
         CancellationToken cancellationToken)

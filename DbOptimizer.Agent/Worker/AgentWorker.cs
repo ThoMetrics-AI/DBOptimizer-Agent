@@ -534,11 +534,22 @@ public class AgentWorker : BackgroundService
                 var parametersJson = paramSet.ParametersJson ?? string.Empty;
                 var parameterSetId = hasRealParamSets ? paramSet.Id : (int?)null;
 
+                // Resolve $query parameters ONCE so both original and optimized executions
+                // use identical parameter values. Without this, $query entries using
+                // ORDER BY NEWID() produce different random values for each execution,
+                // benchmarking two different workloads.
+                Dictionary<string, object?> resolvedParams;
+                await using (var resolveConn = new Microsoft.Data.SqlClient.SqlConnection(_executor.ConnectionString))
+                {
+                    await resolveConn.OpenAsync(stoppingToken);
+                    resolvedParams = await _executor.ResolveParametersAsync(parametersJson, resolveConn, stoppingToken);
+                }
+
                 // --- Original execution ---
                 CapturedMetrics original;
                 try
                 {
-                    original = await _executor.ExecuteAndCaptureAsync(obj, parametersJson, stoppingToken);
+                    original = await _executor.ExecuteAndCaptureAsync(obj, resolvedParams, stoppingToken);
 
                     results.Add(new ExecutionResultDto
                     {
@@ -574,7 +585,7 @@ public class AgentWorker : BackgroundService
                             ObjectTypeId = obj.ObjectTypeId,
                         };
 
-                        var optimized = await _executor.ExecuteAndCaptureAsync(optimizerObj, parametersJson, stoppingToken);
+                        var optimized = await _executor.ExecuteAndCaptureAsync(optimizerObj, resolvedParams, stoppingToken);
 
                         // --- Phase 3: sampled checksum for large result sets ---
                         // If either side exceeded the row threshold, re-execute both under
@@ -614,6 +625,16 @@ public class AgentWorker : BackgroundService
                             originalForCompare, optimizedForCompare,
                             isDeterministic: probeIsDeterministic ?? true,
                             floatEpsilon: _config.FloatEpsilon);
+
+                        _logger.LogDebug(
+                            "Job {JobId}: [{Schema}].[{Object}] validation — " +
+                            "positionalHash: {OrigHash}/{OptHash}, " +
+                            "orderIndepHash: {OrigOI}/{OptOI}, " +
+                            "checksumMatch={CsMatch}, skipReason={Skip}",
+                            jobId, obj.SchemaName, obj.ObjectName,
+                            originalForCompare.ResultHash, optimizedForCompare.ResultHash,
+                            originalForCompare.OrderIndependentHash, optimizedForCompare.OrderIndependentHash,
+                            validation.ChecksumMatch, validation.SkipReason ?? "(none)");
 
                         results.Add(new ExecutionResultDto
                         {
